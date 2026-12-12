@@ -6,9 +6,16 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
     import Bandera.Dashboard.Components
     alias Bandera.Dashboard.Theme
 
+    @usage_refresh_interval 1_000
+
     @impl true
     def mount(_params, _session, socket) do
-      if connected?(socket), do: subscribe_to_changes()
+      usage_status = Bandera.Dashboard.Stale.usage_status()
+
+      if connected?(socket) do
+        subscribe_to_changes()
+        if usage_status == :loading, do: schedule_usage_refresh()
+      end
 
       socket =
         socket
@@ -25,7 +32,10 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
           sort: :name,
           sort_dir: :asc,
           stale_set: Bandera.Dashboard.Stale.stale_set(),
-          usage_available: Bandera.Dashboard.Stale.usage_available?()
+          usage_status: usage_status,
+          create_error: nil,
+          similar_pairs: [],
+          base_path: "/"
         )
         |> load_flags()
 
@@ -33,15 +43,22 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
     end
 
     @impl true
-    def handle_params(params, _uri, socket) do
+    def handle_params(params, uri, socket) do
       view = if params["view"] == "table", do: :table, else: :cards
       grouped = params["grouped"] != "false"
       sort = parse_sort(params["sort"])
       sort_dir = if params["dir"] == "desc", do: :desc, else: :asc
+      base_path = URI.parse(uri).path
 
       {:noreply,
        socket
-       |> assign(view: view, grouped: grouped, sort: sort, sort_dir: sort_dir)
+       |> assign(
+         view: view,
+         grouped: grouped,
+         sort: sort,
+         sort_dir: sort_dir,
+         base_path: base_path
+       )
        |> recompute_groups()}
     end
 
@@ -66,22 +83,38 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
           />
         </form>
 
-        <.usage_warning :if={not @usage_available} theme={@theme} />
+        <form phx-submit="create_flag" class={Theme.class(@theme, :create_form)}>
+          <input
+            class={Theme.class(@theme, :input)}
+            type="text"
+            name="flag_name"
+            placeholder="new.flag.name"
+            autocomplete="off"
+          />
+          <button class={Theme.class(@theme, :primary_button)} type="submit">Create</button>
+        </form>
+        <div :if={@create_error} class={Theme.class(@theme, :flash)}>
+          {@create_error}
+        </div>
+
+        <.usage_warning :if={@usage_status != :ready} status={@usage_status} theme={@theme} />
+
+        <.similarity_warning :if={@similar_pairs != []} pairs={@similar_pairs} theme={@theme} />
 
         <div class={Theme.class(@theme, :view_controls)}>
           <span>
             <.link
-              patch={"/flags?" <> URI.encode_query(%{"view" => "cards", "grouped" => to_string(@grouped)})}
+              patch={@base_path <> "?" <> URI.encode_query(%{"view" => "cards", "grouped" => to_string(@grouped)})}
               class={Theme.class(@theme, if(@view == :cards, do: :view_toggle_active, else: :view_toggle_inactive))}
             >Cards</.link>
             <.link
-              patch="/flags?view=table"
+              patch={@base_path <> "?view=table"}
               class={Theme.class(@theme, if(@view == :table, do: :view_toggle_active, else: :view_toggle_inactive))}
             >Table</.link>
           </span>
           <.link
             :if={@view == :cards}
-            patch={"/flags?" <> URI.encode_query(%{"view" => "cards", "grouped" => to_string(not @grouped)})}
+            patch={@base_path <> "?" <> URI.encode_query(%{"view" => "cards", "grouped" => to_string(not @grouped)})}
             class={Theme.class(@theme, :grouping_toggle)}
           >
             {if @grouped, do: "[✓]", else: "[ ]"} Group by namespace
@@ -326,6 +359,16 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
       {:noreply, socket |> assign(:flash_error, nil) |> refresh()}
     end
 
+    def handle_event("toggle_actor_gate", %{"flag" => name, "actor" => actor}, socket) do
+      flag_name = String.to_existing_atom(name)
+
+      if gate_enabled?(socket, name, :actor, actor),
+        do: Bandera.disable(flag_name, for_actor: actor),
+        else: Bandera.enable(flag_name, for_actor: actor)
+
+      {:noreply, socket |> assign(:flash_error, nil) |> refresh()}
+    end
+
     def handle_event("group_input", %{"flag" => name, "group" => group}, socket) do
       {:noreply, update(socket, :group_drafts, &Map.put(&1, name, group))}
     end
@@ -348,6 +391,16 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
 
     def handle_event("remove_group", %{"flag" => name, "group" => group}, socket) do
       Bandera.clear(String.to_existing_atom(name), for_group: group)
+      {:noreply, socket |> assign(:flash_error, nil) |> refresh()}
+    end
+
+    def handle_event("toggle_group_gate", %{"flag" => name, "group" => group}, socket) do
+      flag_name = String.to_existing_atom(name)
+
+      if gate_enabled?(socket, name, :group, group),
+        do: Bandera.disable(flag_name, for_group: group),
+        else: Bandera.enable(flag_name, for_group: group)
+
       {:noreply, socket |> assign(:flash_error, nil) |> refresh()}
     end
 
@@ -491,6 +544,30 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
       {:noreply, socket |> assign(:flash_error, nil) |> refresh()}
     end
 
+    @create_name_regex ~r/^[a-z][a-z0-9_.]*$/
+    def handle_event("create_flag", %{"flag_name" => raw}, socket) do
+      name = String.trim(raw)
+
+      cond do
+        name == "" ->
+          {:noreply, assign(socket, :create_error, "Flag name can't be blank.")}
+
+        String.length(name) > 64 ->
+          {:noreply, assign(socket, :create_error, "Flag name must be 64 characters or fewer.")}
+
+        not Regex.match?(@create_name_regex, name) ->
+          {:noreply,
+           assign(
+             socket,
+             :create_error,
+             "Invalid name. Use lowercase letters, digits, dots, and underscores; must start with a letter."
+           )}
+
+        true ->
+          create_unless_stored(name, socket)
+      end
+    end
+
     def handle_event("sort", %{"col" => col}, socket) do
       new_sort = parse_sort(col)
 
@@ -512,9 +589,52 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
        |> refresh()}
     end
 
+    # Creating a flag writes its boolean gate off, so it must not run for a flag
+    # the store already holds: that would switch a flag that is on off for
+    # everyone. Asks the persistent store (all_flag_names/0 skips the node cache),
+    # so a flag another node just wrote counts too.
+    defp create_unless_stored(name, socket) do
+      case Bandera.all_flag_names() do
+        {:ok, names} ->
+          if Enum.any?(names, &(Atom.to_string(&1) == name)) do
+            {:noreply,
+             assign(socket, :create_error, "That flag already exists, so nothing was changed.")}
+          else
+            create(name, socket)
+          end
+
+        {:error, reason} ->
+          {:noreply, assign(socket, :create_error, "Failed to create flag: #{inspect(reason)}")}
+      end
+    end
+
+    defp create(name, socket) do
+      # String.to_atom is safe here: input is restricted to at most 64 characters
+      # matching ~r/^[a-z][a-z0-9_.]*$/, only reachable from an authenticated dashboard session.
+      flag_atom = String.to_atom(name)
+
+      case Bandera.disable(flag_atom) do
+        {:ok, _} ->
+          {:noreply, socket |> assign(:create_error, nil) |> refresh()}
+
+        {:error, reason} ->
+          {:noreply, assign(socket, :create_error, "Failed to create flag: #{inspect(reason)}")}
+      end
+    end
+
     @impl true
     def handle_info({:bandera_change, _flag, _id}, socket) do
       {:noreply, refresh(socket)}
+    end
+
+    def handle_info(:refresh_usage, socket) do
+      socket = refresh_usage(socket)
+
+      if socket.assigns.usage_status == :loading do
+        schedule_usage_refresh()
+      end
+
+      {:noreply, socket}
     end
 
     def handle_info(_msg, socket), do: {:noreply, socket}
@@ -528,7 +648,13 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
           {:error, _} -> []
         end
 
-      socket |> assign(:all_flags, flags) |> recompute_groups()
+      flag_names = Enum.map(flags, & &1.name)
+      similar = Bandera.Dashboard.Similarity.similar_pairs(flag_names)
+
+      socket
+      |> assign(:all_flags, flags)
+      |> assign(:similar_pairs, similar)
+      |> recompute_groups()
     end
 
     defp recompute_groups(socket) do
@@ -684,12 +810,27 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
       end)
     end
 
+    # Whether the actor/group gate for `target` on flag `name` is currently a
+    # grant (true) vs a deny (false/absent). Used to decide which way to toggle.
+    defp gate_enabled?(socket, name, type, target) do
+      Enum.any?(socket.assigns.all_flags, fn flag ->
+        to_string(flag.name) == name and
+          Enum.any?(flag.gates, fn g ->
+            g.type == type and to_string(g.for) == to_string(target) and g.enabled
+          end)
+      end)
+    end
+
     defp refresh(socket) do
       socket
       |> load_flags()
-      |> assign(
+      |> refresh_usage()
+    end
+
+    defp refresh_usage(socket) do
+      assign(socket,
         stale_set: Bandera.Dashboard.Stale.stale_set(),
-        usage_available: Bandera.Dashboard.Stale.usage_available?()
+        usage_status: Bandera.Dashboard.Stale.usage_status()
       )
     end
 
@@ -707,6 +848,9 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
         _ -> :ok
       end
     end
+
+    defp schedule_usage_refresh,
+      do: Process.send_after(self(), :refresh_usage, @usage_refresh_interval)
 
     defp percentage_kind("actors"), do: {:ok, :actors}
     defp percentage_kind("time"), do: {:ok, :time}

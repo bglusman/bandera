@@ -156,6 +156,13 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
       border-radius: var(--bandera-radius-sm, 8px);
     }
     .bandera-icon-hint { font-size: 13px; margin-left: 6px; cursor: default; }
+    .bandera-hint {
+      font-size: 12px; line-height: 1.5;
+      color: var(--bandera-muted, #64748b);
+      background: var(--bandera-hint-bg, #f8fafc);
+      border-radius: var(--bandera-radius-sm, 8px);
+      padding: 8px 10px; margin-bottom: 10px;
+    }
     .bandera-full-name {
       font-size: 11px; font-weight: 400;
       color: var(--bandera-muted, #94a3b8);
@@ -189,6 +196,17 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
       vertical-align: middle;
     }
     .bandera-tr:hover > .bandera-td { background: var(--bandera-surface-2, #f8fafc); }
+    .bandera-create-form { display: flex; gap: 8px; align-items: center; margin-bottom: 14px; }
+    .bandera-create-form .bandera-input { flex: 1 1 200px; }
+    .bandera-similarity-warning {
+      padding: 10px 14px; margin-bottom: 14px; font-size: 13px;
+      color: var(--bandera-warn-fg, #92400e);
+      background: var(--bandera-warn-bg, #fffbeb);
+      border: 1px solid var(--bandera-warn-border, #fde68a);
+      border-radius: var(--bandera-radius-sm, 8px);
+    }
+    .bandera-similarity-warning ul { margin: 6px 0 0; padding-left: 18px; }
+    .bandera-similarity-warning li { margin-bottom: 2px; }
     """
 
     @doc """
@@ -230,18 +248,42 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
       """
     end
 
-    @doc "Renders an amber warning banner when Bandera.Usage is not running."
+    @doc "Renders an amber warning banner when usage history is unavailable or loading."
     attr(:theme, :atom, default: :standalone)
+    attr(:status, :atom, required: true)
 
     @spec usage_warning(map()) :: Phoenix.LiveView.Rendered.t()
     def usage_warning(assigns) do
       ~H"""
       <div class={Theme.class(@theme, :flash_warn)}>
-        Stale flag detection is unavailable. Add <code>Bandera.Usage</code> to your
-        supervision tree and call <code>Bandera.Usage.attach/0</code> at boot to enable it.
-        <a href="https://hexdocs.pm/bandera/Bandera.Usage.html" target="_blank" rel="noopener">
-          See the documentation →
-        </a>
+        <%= if @status == :loading do %>
+          Usage history is loading. Stale and never-evaluated indicators will appear once
+          persisted history is available.
+        <% else %>
+          Stale flag detection is unavailable. Add <code>Bandera.Usage</code> to your
+          supervision tree to enable it.
+          <a href="https://hexdocs.pm/bandera/Bandera.Usage.html" target="_blank" rel="noopener">
+            See the documentation →
+          </a>
+        <% end %>
+      </div>
+      """
+    end
+
+    attr(:pairs, :list, required: true)
+    attr(:theme, :atom, default: :standalone)
+
+    @spec similarity_warning(map()) :: Phoenix.LiveView.Rendered.t()
+    def similarity_warning(assigns) do
+      ~H"""
+      <div :if={@pairs != []} class={Theme.class(@theme, :similarity_warning)}>
+        <strong>Possible typos detected</strong> — one of each pair may be a typo of the other.
+        <ul>
+          <li :for={{a, b, score} <- @pairs}>
+            <code>:{a}</code> and <code>:{b}</code>
+            <span>(score: {Float.round(score, 2)})</span>
+          </li>
+        </ul>
       </div>
       """
     end
@@ -366,11 +408,26 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
     @spec flag_editor(map()) :: Phoenix.LiveView.Rendered.t()
     def flag_editor(assigns) do
       ~H"""
+      <div class={Theme.class(@theme, :hint)}>
+        <strong>How gates combine:</strong>
+        An actor setting always wins over a group setting (a user turned <em>on</em>
+        individually stays on even if their group is <em>off</em>). Among groups,
+        <em>on</em> beats <em>off</em> — a user in any allowed group is in.
+        Use the on/off toggles to grant or deny without removing the gate.
+      </div>
+
       <fieldset class={Theme.class(@theme, :fieldset)}>
         <legend class={Theme.class(@theme, :legend)}>Actors</legend>
         <ul class={Theme.class(@theme, :gate_list)}>
-          <li :for={id <- actor_targets(@flag)} class={Theme.class(@theme, :gate_item)}>
+          <li :for={{id, enabled} <- actor_targets(@flag)} class={Theme.class(@theme, :gate_item)}>
             <code>{id}</code>
+            <button
+              type="button"
+              class={Theme.class(@theme, if(enabled, do: :toggle_on, else: :toggle_off))}
+              phx-click="toggle_actor_gate"
+              phx-value-flag={@flag.name}
+              phx-value-actor={id}
+            >{if enabled, do: "on", else: "off"}</button>
             <button
               type="button"
               class={Theme.class(@theme, :danger_button)}
@@ -396,8 +453,15 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
       <fieldset class={Theme.class(@theme, :fieldset)}>
         <legend class={Theme.class(@theme, :legend)}>Groups</legend>
         <ul class={Theme.class(@theme, :gate_list)}>
-          <li :for={name <- group_targets(@flag)} class={Theme.class(@theme, :gate_item)}>
+          <li :for={{name, enabled} <- group_targets(@flag)} class={Theme.class(@theme, :gate_item)}>
             <code>{name}</code>
+            <button
+              type="button"
+              class={Theme.class(@theme, if(enabled, do: :toggle_on, else: :toggle_off))}
+              phx-click="toggle_group_gate"
+              phx-value-flag={@flag.name}
+              phx-value-group={name}
+            >{if enabled, do: "on", else: "off"}</button>
             <button
               type="button"
               class={Theme.class(@theme, :danger_button)}
@@ -621,11 +685,11 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
     end
 
     defp actor_targets(flag) do
-      for g <- flag.gates, Bandera.Gate.actor?(g), do: g.for
+      for(g <- flag.gates, Bandera.Gate.actor?(g), do: {g.for, g.enabled}) |> Enum.sort()
     end
 
     defp group_targets(flag) do
-      for g <- flag.gates, Bandera.Gate.group?(g), do: g.for
+      for(g <- flag.gates, Bandera.Gate.group?(g), do: {g.for, g.enabled}) |> Enum.sort()
     end
 
     defp segment_targets(flag), do: for(g <- flag.gates, Bandera.Gate.segment?(g), do: g.for)
